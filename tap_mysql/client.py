@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import datetime
+import functools
 from typing import TYPE_CHECKING, Any
 
 import singer_sdk.helpers._typing
 import sqlalchemy
 from sqlalchemy import event as sa_event
-from sqlalchemy.types import TypeDecorator, DateTime, Date
+from sqlalchemy.dialects import mysql
+from sqlalchemy.types import TypeDecorator, DateTime, Date, Enum, String
 from singer_sdk import SQLConnector, SQLStream
 from singer_sdk import typing as th
 from singer_sdk._singerlib import CatalogEntry, MetadataMapping, Schema
@@ -16,7 +18,7 @@ from singer_sdk.helpers._typing import TypeConformanceLevel
 from sqlalchemy import text
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from sqlalchemy.engine import Engine
     from sqlalchemy.engine.reflection import Inspector, ReflectedPrimaryKeyConstraint
@@ -543,12 +545,21 @@ class MySQLStream(SQLStream):
             column_names=physical_column_names,
         )
 
-        # Apply TypeDecorators to Date and  DateTime columns
+        # Apply TypeDecorators to Date, DateTime and text columns
+        decode_fallbacks: dict[str, int] = {}
         for column in table.columns:
             if isinstance(column.type, DateTime):
                 column.type = ZeroDateTimeToNull()
             elif isinstance(column.type, Date):
                 column.type = ZeroDateToNull()
+            elif isinstance(column.type, String) and not isinstance(
+                column.type, (Enum, mysql.SET)
+            ):
+                column.type = LenientText(
+                    on_fallback=functools.partial(
+                        self._on_decode_fallback, decode_fallbacks, column.name
+                    )
+                )
 
         query_columns = [
             table.columns[column_name]
@@ -596,6 +607,91 @@ class MySQLStream(SQLStream):
             result = conn.execute(query)
             for row in result.mappings():
                 yield dict(row)
+
+        if decode_fallbacks:
+            self.logger.warning(
+                "Stream '%s': %d value(s) were not valid UTF-8 and were decoded "
+                "as cp1252/latin-1, per column: %s",
+                self.name,
+                sum(decode_fallbacks.values()),
+                decode_fallbacks,
+            )
+
+    def _on_decode_fallback(self, counts: dict[str, int], column_name: str) -> None:
+        """Count a non-UTF-8 value, warn on the first one of each column.
+
+        The value itself is never logged: it may hold personal data.
+        """
+        counts[column_name] = counts.get(column_name, 0) + 1
+        if counts[column_name] == 1:
+            self.logger.warning(
+                "Stream '%s', column '%s': value is not valid UTF-8, decoded "
+                "as cp1252/latin-1 (further occurrences are counted at the end "
+                "of the stream).",
+                self.name,
+                column_name,
+            )
+
+
+# cp1252 leaves 0x81, 0x8D, 0x8F, 0x90, 0x9D undefined: decode them as latin-1
+# (surrogateescape maps byte b to U+DC00+b, translated back to U+00b).
+_CP1252_UNDEFINED_TO_LATIN1 = {0xDC00 + b: b for b in b"\x81\x8d\x8f\x90\x9d"}
+_UTF8_CHARSETS = ("utf8mb4", "utf8mb3", "utf8")
+
+
+class LenientText(TypeDecorator):
+    """Text column that never fails on bytes that are not valid UTF-8.
+
+    The column is selected as raw bytes so the driver does not decode it (and
+    raise UnicodeDecodeError on legacy latin1/cp1252 rows), then decoded here:
+    UTF-8 first, else cp1252, else latin-1 for the bytes cp1252 leaves
+    undefined. Result keys are unchanged: SQLAlchemy labels the expression with
+    the column name.
+    """
+
+    impl = String
+    # The fallback callback is per stream, so compiled statements are not shared.
+    cache_ok = False
+
+    def __init__(self, on_fallback: Callable[[], None] | None = None) -> None:
+        """Initialize, with a callback run each time the fallback is used."""
+        super().__init__()
+        self.on_fallback = on_fallback
+
+    def column_expression(self, colexpr: Any) -> Any:  # noqa: ANN401
+        """Select the column as raw bytes.
+
+        Only columns in another charset (e.g. latin1) are converted to utf8mb4
+        first: converting a utf8 column would truncate its invalid bytes.
+        type_coerce keeps this type, so process_result_value still runs.
+        """
+        return sqlalchemy.type_coerce(
+            sqlalchemy.case(
+                (
+                    sqlalchemy.func.charset(colexpr).in_(_UTF8_CHARSETS),
+                    sqlalchemy.cast(colexpr, mysql.BINARY()),
+                ),
+                else_=sqlalchemy.cast(
+                    sqlalchemy.cast(colexpr, mysql.CHAR(charset="utf8mb4")),
+                    mysql.BINARY(),
+                ),
+            ),
+            self,
+        )
+
+    def process_result_value(self, value: Any, dialect: Any) -> Any:  # noqa: ANN401, ARG002
+        """Decode the bytes, falling back to cp1252/latin-1."""
+        if not isinstance(value, (bytes, bytearray)):
+            return value
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            if self.on_fallback is not None:
+                self.on_fallback()
+            return value.decode("cp1252", errors="surrogateescape").translate(
+                _CP1252_UNDEFINED_TO_LATIN1
+            )
+
 
 class ZeroDateTimeToNull(TypeDecorator):
     impl = DateTime
